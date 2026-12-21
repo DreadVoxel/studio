@@ -1,0 +1,86 @@
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      quality:
+        description: "preview = small and fast, final = 1080x1920"
+        type: choice
+        options: [preview, final]
+        default: preview
+      chunks:
+        description: "How many parallel jobs to split the frames into (max 20 on a free account)"
+        type: string
+        default: "12"
+      voice:
+        description: "Generate a voiceover from script.txt"
+        type: boolean
+        default: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        run: echo "matrix=$(python3 tools.py plan ${{ inputs.chunks }})" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 libsm6 libegl1 xz-utils
+      - name: Cache Blender
+        id: bcache
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-4.2.3-linux-x64
+      - name: Download Blender
+        if: steps.bcache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/blender
+          wget -q https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz -O /tmp/b.tar.xz
+          tar -xf /tmp/b.tar.xz -C ~/blender --strip-components=1
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+        run: >
+          ~/blender/blender -b -P scene.py --
+          ${{ inputs.quality == 'preview' && '--preview' || '' }}
+          --start ${{ matrix.start }} --end ${{ matrix.end }} --out frames
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.start }}
+          path: frames/
+          retention-days: 1
+
+  assemble:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          path: frames
+          merge-multiple: true
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+      - name: Build MP4
+        run: python3 tools.py video ${{ inputs.voice && '--voice' || '' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ inputs.quality }}
+          path: final.mp4
+          retention-days: 30
